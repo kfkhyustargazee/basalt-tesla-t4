@@ -448,12 +448,11 @@ struct VSmem4Direct {
 
 __device__ __forceinline__ void cp_async16_ca_zfill(void* dst, const void* src, bool valid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
 #elif defined(__CUDA_ARCH__)
-    __trap();
+    *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-
 }
 __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), b);

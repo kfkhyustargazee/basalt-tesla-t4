@@ -369,13 +369,12 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
 }
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
-    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem) : "memory");
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(gmem) : "memory");
 #elif defined(__CUDA_ARCH__)
-    __trap();
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
 #endif
-
 }
 __device__ __forceinline__ void cp_async_commit() { 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

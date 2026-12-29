@@ -584,6 +584,24 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_exact_kernel(const uint8_t* __re
 
 // One resident wave of each kernel: the screen's grid is sized for eight columns at every column count (its blocks, so
 // its thresholds, do not depend on the window's width), and dynamic shared-memory opt-in is cached per device.
+// Hopper TMA + int8 m16n8k32 kernels (i8p_screen_kernel, i8p_exact_kernel) are sm_90+ only;
+// below sm_90 use the exact warp-per-row GPU kernel (i8p_rows_kernel) so head_i8 works natively on Turing (sm_75).
+bool i8p_has_tma(int dev) {
+    static std::atomic<signed char> known[64];
+    if (dev < 0 || dev >= 64) return false;
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 1 : -1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k > 0;
+}
+
 template <int NC>
 void grids(int& screen, int& exact, int& rows) {
     static std::atomic<bool> set[64];
@@ -592,19 +610,21 @@ void grids(int& screen, int& exact, int& rows) {
     if (!set[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!set[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kScreenSmem),
-                         "i8p screen");
-            opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<kCols>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kScreenSmem),
-                         "i8p screen");
-            opt_in_check(cudaFuncSetAttribute(i8p_exact_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kExactSmem),
-                         "i8p exact");
             int sms = 0, a = 0, e = 0, b = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, kTcNT, kScreenSmem);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&e, i8p_exact_kernel<NC>, kTcNT, kExactSmem);
+            if (i8p_has_tma(dev)) {
+                opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kScreenSmem),
+                             "i8p screen");
+                opt_in_check(cudaFuncSetAttribute(i8p_screen_kernel<kCols>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kScreenSmem),
+                             "i8p screen");
+                opt_in_check(cudaFuncSetAttribute(i8p_exact_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  kExactSmem),
+                             "i8p exact");
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, i8p_screen_kernel<kCols>, kTcNT, kScreenSmem);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&e, i8p_exact_kernel<NC>, kTcNT, kExactSmem);
+            }
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, i8p_rows_kernel<NC>, NT, 0);
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
             g[dev][1] = (sms > 0 ? sms : 1) * (e > 0 ? e : 1);
@@ -643,21 +663,23 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
             VScratch* vs, cudaStream_t s) {
     int screen = 0, exact = 0, grid = 0;
     grids<NC>(screen, exact, grid);
-    if (ids == nullptr && k == nullptr) {
+    const bool tma = i8p_has_tma(opt_in_device("i8p head"));
+    if (ids == nullptr && k == nullptr && tma) {
         const int n_sb = n_rows / i8p::kSuperRows;
         const int eg = std::min(exact, std::max(n_sb, 1));
         launch_pdl(i8p_exact_kernel<NC>, dim3((unsigned) eg), dim3(kTcNT), kExactSmem, s, w, sw, x.codes, x.scales, y,
                    n_rows, ld);
         return;
     }
-    if (k != nullptr)
+    if (k != nullptr && tma)
         launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(kTcNT), kScreenSmem, s, w, sw, x.codes, x.scales,
                    y, n_rows, ld, k, vs);
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
     grid = (n_rows + per_block - 1) / per_block;
+    const int* k_use = tma ? k : nullptr;
     launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, ids,
-               per_block, k, (const VScratch*) vs);
+               per_block, k_use, (const VScratch*) vs);
 }
 
 void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, int ncols,

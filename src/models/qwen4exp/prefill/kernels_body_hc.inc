@@ -72,13 +72,12 @@ constexpr int UM_SMEM = UM_ST * (UM_BM + UM_BN) * UM_BK * 2;
 static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mix tiles");
 
 __device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
-    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
 #elif defined(__CUDA_ARCH__)
-    __trap();
+    *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-
 }
 __device__ __forceinline__ void um_commit() { 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -93,14 +92,41 @@ __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
 }
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    auto bf_lo = [](uint32_t u) -> float { return __uint_as_float(u << 16); };
+    auto bf_hi = [](uint32_t u) -> float { return __uint_as_float(u & 0xFFFF0000u); };
+    float s0 = d[0], s1 = d[1], s2 = d[2], s3 = d[3];
+#pragma unroll
+    for (int tp = 0; tp < 4; ++tp) {
+        const int src_a = g * 4 + tp;
+        const int src_b0 = (2 * t) * 4 + tp;
+        const int src_b1 = (2 * t + 1) * 4 + tp;
+        const uint32_t a0 = __shfl_sync(0xffffffffu, a[0], src_a);
+        const uint32_t a1 = __shfl_sync(0xffffffffu, a[1], src_a);
+        const uint32_t a2 = __shfl_sync(0xffffffffu, a[2], src_a);
+        const uint32_t a3 = __shfl_sync(0xffffffffu, a[3], src_a);
+        const uint32_t b0_c0 = __shfl_sync(0xffffffffu, b0, src_b0);
+        const uint32_t b1_c0 = __shfl_sync(0xffffffffu, b1, src_b0);
+        const uint32_t b0_c1 = __shfl_sync(0xffffffffu, b0, src_b1);
+        const uint32_t b1_c1 = __shfl_sync(0xffffffffu, b1, src_b1);
+        s0 = fmaf(bf_lo(a0), bf_lo(b0_c0), fmaf(bf_hi(a0), bf_hi(b0_c0), s0));
+        s0 = fmaf(bf_lo(a2), bf_lo(b1_c0), fmaf(bf_hi(a2), bf_hi(b1_c0), s0));
+        s1 = fmaf(bf_lo(a0), bf_lo(b0_c1), fmaf(bf_hi(a0), bf_hi(b0_c1), s1));
+        s1 = fmaf(bf_lo(a2), bf_lo(b1_c1), fmaf(bf_hi(a2), bf_hi(b1_c1), s1));
+        s2 = fmaf(bf_lo(a1), bf_lo(b0_c0), fmaf(bf_hi(a1), bf_hi(b0_c0), s2));
+        s2 = fmaf(bf_lo(a3), bf_lo(b1_c0), fmaf(bf_hi(a3), bf_hi(b1_c0), s2));
+        s3 = fmaf(bf_lo(a1), bf_lo(b0_c1), fmaf(bf_hi(a1), bf_hi(b0_c1), s3));
+        s3 = fmaf(bf_lo(a3), bf_lo(b1_c1), fmaf(bf_hi(a3), bf_hi(b1_c1), s3));
+    }
+    d[0] = s0; d[1] = s1; d[2] = s2; d[3] = s3;
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
-
 }
 // a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
 // of an ldmatrix read sit in distinct banks
@@ -246,25 +272,83 @@ constexpr int UQ_KT = LR / 2 / UM_BK;
 static_assert(LR % (2 * UM_BK) == 0 && UQ_KT >= UM_ST - 1, "gr_up_mix_q tiles");
 __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[0]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a[2]), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a[3]), "r"(b1));
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
-
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Bit-exact E4M3FN -> FP16 -> FP32 m16n8k32 fallback for Turing (hc_fp8 prefill).
+    auto e4m3_f32 = [](uint32_t word, int byte_idx) -> float {
+        const uint8_t code = (uint8_t) ((word >> (8 * byte_idx)) & 0xFFu);
+        const uint16_t sign = (uint16_t) ((code & 0x80u) << 8);
+        const uint16_t exp = (uint16_t) ((code >> 3) & 0x0Fu);
+        const uint16_t mant = (uint16_t) (code & 0x07u);
+        uint16_t hbits;
+        if (exp == 0u) {
+            if (mant == 0u) hbits = sign;
+            else {
+                // subnormal E4M3FN: (-1)^s * mant * 2^-9
+                static constexpr uint16_t kSub[8] = {
+                    0x0000u, 0x1800u, 0x1C00u, 0x1E00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u};
+                hbits = (uint16_t) (sign | kSub[mant]);
+            }
+        } else if (exp == 15u && mant == 7u) {
+            hbits = 0x7E00u;
+        } else {
+            hbits = (uint16_t) (sign | ((exp + 8u) << 10) | (mant << 7));
+        }
+        return __half2float(__ushort_as_half(hbits));
+    };
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    float s0 = d[0], s1 = d[1], s2 = d[2], s3 = d[3];
+#pragma unroll
+    for (int tp = 0; tp < 4; ++tp) {
+        const int src_a = g * 4 + tp;
+        const int src_b0 = (2 * t) * 4 + tp;
+        const int src_b1 = (2 * t + 1) * 4 + tp;
+        const uint32_t a0 = __shfl_sync(0xffffffffu, a[0], src_a);
+        const uint32_t a1 = __shfl_sync(0xffffffffu, a[1], src_a);
+        const uint32_t a2 = __shfl_sync(0xffffffffu, a[2], src_a);
+        const uint32_t a3 = __shfl_sync(0xffffffffu, a[3], src_a);
+        const uint32_t b0_c0 = __shfl_sync(0xffffffffu, b0, src_b0);
+        const uint32_t b1_c0 = __shfl_sync(0xffffffffu, b1, src_b0);
+        const uint32_t b0_c1 = __shfl_sync(0xffffffffu, b0, src_b1);
+        const uint32_t b1_c1 = __shfl_sync(0xffffffffu, b1, src_b1);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float fa0 = e4m3_f32(a0, b), fa1 = e4m3_f32(a1, b);
+            const float fa2 = e4m3_f32(a2, b), fa3 = e4m3_f32(a3, b);
+            const float fb0_0 = e4m3_f32(b0_c0, b), fb1_0 = e4m3_f32(b1_c0, b);
+            const float fb0_1 = e4m3_f32(b0_c1, b), fb1_1 = e4m3_f32(b1_c1, b);
+            s0 = fmaf(fa0, fb0_0, fmaf(fa2, fb1_0, s0));
+            s1 = fmaf(fa0, fb0_1, fmaf(fa2, fb1_1, s1));
+            s2 = fmaf(fa1, fb0_0, fmaf(fa3, fb1_0, s2));
+            s3 = fmaf(fa1, fb0_1, fmaf(fa3, fb1_1, s3));
+        }
+    }
+    d[0] = s0; d[1] = s1; d[2] = s2; d[3] = s3;
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
-
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
 template <bool F8>

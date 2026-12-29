@@ -41,11 +41,10 @@ struct XorTree<C, 0> {
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 #elif defined(__CUDA_ARCH__)
-    __trap();
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
-
 }
 __device__ __forceinline__ void cp_async_commit() { 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

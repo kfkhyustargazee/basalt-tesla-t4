@@ -60,13 +60,12 @@ constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
-    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
 #elif defined(__CUDA_ARCH__)
-    __trap();
+    *reinterpret_cast<uint4*>(smem) = valid ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-
 }
 __device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
@@ -94,6 +93,35 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
                      "{%0,%1,%2,%3};\n"
                      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        // Bit-exact BF16->FP32 m16n8k16 fallback for Turing (no hardware BF16 MMA).
+        const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+        auto bf_lo = [](uint32_t u) -> float { return __uint_as_float(u << 16); };
+        auto bf_hi = [](uint32_t u) -> float { return __uint_as_float(u & 0xFFFF0000u); };
+        float s0 = d[0], s1 = d[1], s2 = d[2], s3 = d[3];
+#pragma unroll
+        for (int tp = 0; tp < 4; ++tp) {
+            const int src_a = g * 4 + tp;
+            const int src_b0 = (2 * t) * 4 + tp;
+            const int src_b1 = (2 * t + 1) * 4 + tp;
+            const uint32_t a0 = __shfl_sync(0xffffffffu, a[0], src_a);
+            const uint32_t a1 = __shfl_sync(0xffffffffu, a[1], src_a);
+            const uint32_t a2 = __shfl_sync(0xffffffffu, a[2], src_a);
+            const uint32_t a3 = __shfl_sync(0xffffffffu, a[3], src_a);
+            const uint32_t b0_c0 = __shfl_sync(0xffffffffu, b0, src_b0);
+            const uint32_t b1_c0 = __shfl_sync(0xffffffffu, b1, src_b0);
+            const uint32_t b0_c1 = __shfl_sync(0xffffffffu, b0, src_b1);
+            const uint32_t b1_c1 = __shfl_sync(0xffffffffu, b1, src_b1);
+            s0 = fmaf(bf_lo(a0), bf_lo(b0_c0), fmaf(bf_hi(a0), bf_hi(b0_c0), s0));
+            s0 = fmaf(bf_lo(a2), bf_lo(b1_c0), fmaf(bf_hi(a2), bf_hi(b1_c0), s0));
+            s1 = fmaf(bf_lo(a0), bf_lo(b0_c1), fmaf(bf_hi(a0), bf_hi(b0_c1), s1));
+            s1 = fmaf(bf_lo(a2), bf_lo(b1_c1), fmaf(bf_hi(a2), bf_hi(b1_c1), s1));
+            s2 = fmaf(bf_lo(a1), bf_lo(b0_c0), fmaf(bf_hi(a1), bf_hi(b0_c0), s2));
+            s2 = fmaf(bf_lo(a3), bf_lo(b1_c0), fmaf(bf_hi(a3), bf_hi(b1_c0), s2));
+            s3 = fmaf(bf_lo(a1), bf_lo(b0_c1), fmaf(bf_hi(a1), bf_hi(b0_c1), s3));
+            s3 = fmaf(bf_lo(a3), bf_lo(b1_c1), fmaf(bf_hi(a3), bf_hi(b1_c1), s3));
+        }
+        d[0] = s0; d[1] = s1; d[2] = s2; d[3] = s3;
 #elif defined(__CUDA_ARCH__)
         __trap();
 #endif
